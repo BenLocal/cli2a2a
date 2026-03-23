@@ -17,4 +17,3 @@ go run ./cmd/gateway
 Environment variables:
 
 - `LISTEN_ADDR` defaults to `:8080`
-- `DATABASE_DSN` defaults to `file:gateway.db?cache=shared&_foreign_keys=on`

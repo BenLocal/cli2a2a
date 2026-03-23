@@ -9,8 +9,7 @@ type Config struct {
 
 func Load() Config {
 	cfg := Config{
-		ListenAddr:  ":8080",
-		DatabaseDSN: "file:gateway.db?cache=shared&_foreign_keys=on",
+		ListenAddr: ":8080",
 	}
 
 	if v := os.Getenv("LISTEN_ADDR"); v != "" {
