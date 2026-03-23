@@ -13,7 +13,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:    cfg.ListenAddr,
-		Handler: a2a.NewServer(nil),
+		Handler: a2a.NewServer(),
 	}
 
 	log.Fatal(srv.ListenAndServe())
