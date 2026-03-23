@@ -4,7 +4,8 @@ import "fmt"
 
 var allowedTaskTransitions = map[TaskState]map[TaskState]struct{}{
 	TaskPending: {
-		TaskStarting: {},
+		TaskStarting:    {},
+		TaskCancelled:   {},
 	},
 	TaskStarting: {
 		TaskStreaming:    {},
@@ -46,12 +47,4 @@ func ValidateTransition(from, to TaskState) error {
 	}
 
 	return nil
-}
-
-func MustTransition(from, to TaskState) TaskState {
-	if err := ValidateTransition(from, to); err != nil {
-		panic(err)
-	}
-
-	return to
 }
