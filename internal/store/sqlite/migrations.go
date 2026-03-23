@@ -6,10 +6,6 @@ import (
 )
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
-		return err
-	}
-
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS sessions (
 			id TEXT PRIMARY KEY,
@@ -28,16 +24,18 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			status TEXT NOT NULL,
 			started_at INTEGER,
 			ended_at INTEGER,
-			failure_reason TEXT
+			failure_reason TEXT,
+			UNIQUE(id, session_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS events (
 			id TEXT PRIMARY KEY,
 			session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-			task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+			task_id TEXT NOT NULL,
 			sequence_no INTEGER NOT NULL,
 			event_type TEXT NOT NULL,
 			payload TEXT NOT NULL,
 			created_at INTEGER NOT NULL,
+			FOREIGN KEY (task_id, session_id) REFERENCES tasks(id, session_id) ON DELETE CASCADE,
 			UNIQUE(session_id, sequence_no)
 		)`,
 		`CREATE TABLE IF NOT EXISTS containers (

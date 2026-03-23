@@ -136,6 +136,105 @@ func TestEventRepo_CreateAndListBySession(t *testing.T) {
 	}
 }
 
+func TestEventRepo_RejectsTaskFromDifferentSession(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	taskRepo := sqlite.NewTaskRepo(db)
+	eventRepo := sqlite.NewEventRepo(db)
+	sessionA := mustCreateSessionWithID(t, sessionRepo, "session-a")
+	sessionB := mustCreateSessionWithID(t, sessionRepo, "session-b")
+	taskA := mustCreateTask(t, taskRepo, sessionA.ID)
+
+	_, err := eventRepo.Create(context.Background(), sqlite.Event{
+		ID:         "event-cross-session",
+		SessionID:  sessionB.ID,
+		TaskID:     taskA.ID,
+		SequenceNo: 1,
+		EventType:  "started",
+		Payload:    "{}",
+		CreatedAt:  time.Unix(1_700_000_700, 0).UTC(),
+	})
+	if err == nil {
+		t.Fatal("expected cross-session event insert to fail")
+	}
+}
+
+func TestEventRepo_RejectsTaskFromDifferentSession_OnSecondConnection(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	db.SetMaxOpenConns(2)
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	taskRepo := sqlite.NewTaskRepo(db)
+	eventRepo := sqlite.NewEventRepo(db)
+	sessionA := mustCreateSessionWithID(t, sessionRepo, "session-a")
+	sessionB := mustCreateSessionWithID(t, sessionRepo, "session-b")
+	taskA := mustCreateTask(t, taskRepo, sessionA.ID)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(context.Background(), "SELECT 1"); err != nil {
+		t.Fatalf("pin connection: %v", err)
+	}
+
+	_, err = eventRepo.Create(context.Background(), sqlite.Event{
+		ID:         "event-cross-session-2",
+		SessionID:  sessionB.ID,
+		TaskID:     taskA.ID,
+		SequenceNo: 1,
+		EventType:  "started",
+		Payload:    "{}",
+		CreatedAt:  time.Unix(1_700_000_710, 0).UTC(),
+	})
+	if err == nil {
+		t.Fatal("expected cross-session event insert on second connection to fail")
+	}
+}
+
+func TestEventRepo_RejectsDuplicateSequenceNumber(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	taskRepo := sqlite.NewTaskRepo(db)
+	eventRepo := sqlite.NewEventRepo(db)
+	session := mustCreateSessionWithID(t, sessionRepo, "session-seq")
+	task := mustCreateTask(t, taskRepo, session.ID)
+
+	_, err := eventRepo.Create(context.Background(), sqlite.Event{
+		ID:         "event-1",
+		SessionID:  session.ID,
+		TaskID:     task.ID,
+		SequenceNo: 1,
+		EventType:  "started",
+		Payload:    "{}",
+		CreatedAt:  time.Unix(1_700_000_720, 0).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("create first event: %v", err)
+	}
+
+	_, err = eventRepo.Create(context.Background(), sqlite.Event{
+		ID:         "event-2",
+		SessionID:  session.ID,
+		TaskID:     task.ID,
+		SequenceNo: 1,
+		EventType:  "duplicate",
+		Payload:    "{}",
+		CreatedAt:  time.Unix(1_700_000_730, 0).UTC(),
+	})
+	if err == nil {
+		t.Fatal("expected duplicate sequence number to fail")
+	}
+}
+
 func TestContainerRepo_CreateAndLoad(t *testing.T) {
 	db := openSQLiteTestDB(t)
 	defer db.Close()
@@ -167,6 +266,33 @@ func TestContainerRepo_CreateAndLoad(t *testing.T) {
 		t.Fatalf("get container: %v", err)
 	}
 	assertContainerEqual(t, created, loaded)
+}
+
+func TestTaskRepo_CreateAndLoadWithNilNullableFields(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	taskRepo := sqlite.NewTaskRepo(db)
+	session := mustCreateSessionWithID(t, sessionRepo, "session-nil")
+
+	created, err := taskRepo.Create(context.Background(), sqlite.Task{
+		ID:           "task-nil",
+		SessionID:    session.ID,
+		InputPayload: `{"kind":"demo"}`,
+		Status:       "pending",
+	})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+
+	loaded, err := taskRepo.Get(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("get task: %v", err)
+	}
+	if loaded.StartedAt != nil || loaded.EndedAt != nil || loaded.FailureReason != nil {
+		t.Fatalf("expected nil nullable fields, got %+v", loaded)
+	}
 }
 
 func openSQLiteTestDB(t *testing.T) *sql.DB {
@@ -203,6 +329,25 @@ func mustCreateSession(t *testing.T, repo *sqlite.SessionRepo) sqlite.Session {
 		WorkspaceMode: "workspace",
 		WorkspacePath: "/tmp/workspace",
 		ContainerID:   &containerID,
+		Status:        "pending",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	return session
+}
+
+func mustCreateSessionWithID(t *testing.T, repo *sqlite.SessionRepo, id string) sqlite.Session {
+	t.Helper()
+
+	now := time.Unix(1_700_000_000, 123_000_000).UTC()
+	session, err := repo.Create(context.Background(), sqlite.Session{
+		ID:            id,
+		AgentID:       "agent-1",
+		WorkspaceMode: "workspace",
+		WorkspacePath: "/tmp/workspace",
 		Status:        "pending",
 		CreatedAt:     now,
 		UpdatedAt:     now,

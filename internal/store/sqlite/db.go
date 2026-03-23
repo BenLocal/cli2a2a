@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -51,13 +52,10 @@ type Container struct {
 }
 
 func Open(dsn string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", withForeignKeysPragma(dsn))
 	if err != nil {
 		return nil, err
 	}
-
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
 
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
@@ -70,6 +68,13 @@ func Open(dsn string) (*sql.DB, error) {
 	}
 
 	return db, nil
+}
+
+func withForeignKeysPragma(dsn string) string {
+	if strings.Contains(dsn, "?") {
+		return dsn + "&_pragma=foreign_keys(1)"
+	}
+	return dsn + "?_pragma=foreign_keys(1)"
 }
 
 func timeToUnixNano(t time.Time) int64 {
