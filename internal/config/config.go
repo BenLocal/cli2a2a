@@ -12,6 +12,7 @@ type Config struct {
 func Load() Config {
 	cfg := Config{
 		ListenAddr:      ":8080",
+		DatabaseDSN:     "gateway.db",
 		WorkspaceRoot:   ".workspaces",
 		RuntimeImageRef: "cli2a2a-runtime",
 	}

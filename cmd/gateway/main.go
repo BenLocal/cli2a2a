@@ -27,7 +27,7 @@ func main() {
 func run() error {
 	cfg := config.Load()
 
-	db, err := sqlite.Open(defaultDatabaseDSN(cfg.DatabaseDSN))
+	db, err := sqlite.Open(cfg.DatabaseDSN)
 	if err != nil {
 		return fmt.Errorf("open sqlite store: %w", err)
 	}
@@ -66,13 +66,6 @@ func run() error {
 	}
 
 	return nil
-}
-
-func defaultDatabaseDSN(dsn string) string {
-	if dsn != "" {
-		return dsn
-	}
-	return "gateway.db"
 }
 
 type gatewayService struct {
