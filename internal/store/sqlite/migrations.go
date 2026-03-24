@@ -15,7 +15,8 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			container_id TEXT,
 			status TEXT NOT NULL,
 			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL
+			updated_at INTEGER NOT NULL,
+			FOREIGN KEY (container_id) REFERENCES containers(id) ON DELETE SET NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS tasks (
 			id TEXT PRIMARY KEY,
@@ -30,7 +31,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`CREATE TABLE IF NOT EXISTS events (
 			id TEXT PRIMARY KEY,
 			session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-			task_id TEXT NOT NULL,
+			task_id TEXT,
 			sequence_no INTEGER NOT NULL,
 			event_type TEXT NOT NULL,
 			payload TEXT NOT NULL,

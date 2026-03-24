@@ -33,7 +33,7 @@ type Task struct {
 type Event struct {
 	ID         string
 	SessionID  string
-	TaskID     string
+	TaskID     *string
 	SequenceNo int64
 	EventType  string
 	Payload    string

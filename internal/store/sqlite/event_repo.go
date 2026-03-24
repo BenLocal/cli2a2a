@@ -21,7 +21,7 @@ func (r *EventRepo) Create(ctx context.Context, event Event) (Event, error) {
 	`,
 		event.ID,
 		event.SessionID,
-		event.TaskID,
+		stringPtrToValue(event.TaskID),
 		event.SequenceNo,
 		event.EventType,
 		event.Payload,
@@ -49,11 +49,12 @@ func (r *EventRepo) ListBySessionID(ctx context.Context, sessionID string) ([]Ev
 	var events []Event
 	for rows.Next() {
 		var event Event
+		var taskID sql.NullString
 		var createdAt int64
 		if err := rows.Scan(
 			&event.ID,
 			&event.SessionID,
-			&event.TaskID,
+			&taskID,
 			&event.SequenceNo,
 			&event.EventType,
 			&event.Payload,
@@ -61,6 +62,7 @@ func (r *EventRepo) ListBySessionID(ctx context.Context, sessionID string) ([]Ev
 		); err != nil {
 			return nil, err
 		}
+		event.TaskID = nullStringToPtr(taskID)
 		event.CreatedAt = unixNanoToTime(createdAt)
 		events = append(events, event)
 	}

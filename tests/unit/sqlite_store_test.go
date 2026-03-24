@@ -27,13 +27,11 @@ func TestSessionRepo_CreateAndLoad(t *testing.T) {
 
 	repo := sqlite.NewSessionRepo(db)
 	now := time.Unix(1_700_000_000, 123_000_000).UTC()
-	containerID := "container-1"
 	input := sqlite.Session{
 		ID:            "session-1",
 		AgentID:       "agent-1",
 		WorkspaceMode: "workspace",
 		WorkspacePath: "/tmp/workspace",
-		ContainerID:   &containerID,
 		Status:        "pending",
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -52,6 +50,27 @@ func TestSessionRepo_CreateAndLoad(t *testing.T) {
 		t.Fatalf("get session: %v", err)
 	}
 	assertSessionEqual(t, input, loaded)
+}
+
+func TestSessionRepo_RejectsUnknownContainerBinding(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	repo := sqlite.NewSessionRepo(db)
+	containerID := "missing-container"
+	_, err := repo.Create(context.Background(), sqlite.Session{
+		ID:            "session-bad-container",
+		AgentID:       "agent-1",
+		WorkspaceMode: "workspace",
+		WorkspacePath: "/tmp/workspace",
+		ContainerID:   &containerID,
+		Status:        "pending",
+		CreatedAt:     time.Unix(1_700_000_010, 0).UTC(),
+		UpdatedAt:     time.Unix(1_700_000_010, 0).UTC(),
+	})
+	if err == nil {
+		t.Fatal("expected session creation with unknown container to fail")
+	}
 }
 
 func TestTaskRepo_CreateAndLoad(t *testing.T) {
@@ -87,6 +106,43 @@ func TestTaskRepo_CreateAndLoad(t *testing.T) {
 	assertTaskEqual(t, created, loaded)
 }
 
+func TestEventRepo_AllowsSessionLevelEventWithoutTaskID(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	eventRepo := sqlite.NewEventRepo(db)
+	session := mustCreateSessionWithID(t, sessionRepo, "session-runtime")
+	createdAt := time.Unix(1_700_000_250, 0).UTC()
+
+	created, err := eventRepo.Create(context.Background(), sqlite.Event{
+		ID:         "event-session-level",
+		SessionID:  session.ID,
+		TaskID:     nil,
+		SequenceNo: 1,
+		EventType:  "runtime.started",
+		Payload:    `{"state":"ready"}`,
+		CreatedAt:  createdAt,
+	})
+	if err != nil {
+		t.Fatalf("create session-level event: %v", err)
+	}
+	if created.TaskID != nil {
+		t.Fatalf("expected created event task id to be nil, got %v", *created.TaskID)
+	}
+
+	events, err := eventRepo.ListBySessionID(context.Background(), session.ID)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	if events[0].TaskID != nil {
+		t.Fatalf("expected loaded event task id to be nil, got %v", *events[0].TaskID)
+	}
+}
+
 func TestEventRepo_CreateAndListBySession(t *testing.T) {
 	db := openSQLiteTestDB(t)
 	defer db.Close()
@@ -102,7 +158,7 @@ func TestEventRepo_CreateAndListBySession(t *testing.T) {
 	_, err := eventRepo.Create(context.Background(), sqlite.Event{
 		ID:         "event-1",
 		SessionID:  session.ID,
-		TaskID:     task.ID,
+		TaskID:     stringPtr(task.ID),
 		SequenceNo: 1,
 		EventType:  "started",
 		Payload:    `{"step":1}`,
@@ -114,7 +170,7 @@ func TestEventRepo_CreateAndListBySession(t *testing.T) {
 	_, err = eventRepo.Create(context.Background(), sqlite.Event{
 		ID:         "event-2",
 		SessionID:  session.ID,
-		TaskID:     task.ID,
+		TaskID:     stringPtr(task.ID),
 		SequenceNo: 2,
 		EventType:  "completed",
 		Payload:    `{"step":2}`,
@@ -150,7 +206,7 @@ func TestEventRepo_RejectsTaskFromDifferentSession(t *testing.T) {
 	_, err := eventRepo.Create(context.Background(), sqlite.Event{
 		ID:         "event-cross-session",
 		SessionID:  sessionB.ID,
-		TaskID:     taskA.ID,
+		TaskID:     stringPtr(taskA.ID),
 		SequenceNo: 1,
 		EventType:  "started",
 		Payload:    "{}",
@@ -187,7 +243,7 @@ func TestEventRepo_RejectsTaskFromDifferentSession_OnSecondConnection(t *testing
 	_, err = eventRepo.Create(context.Background(), sqlite.Event{
 		ID:         "event-cross-session-2",
 		SessionID:  sessionB.ID,
-		TaskID:     taskA.ID,
+		TaskID:     stringPtr(taskA.ID),
 		SequenceNo: 1,
 		EventType:  "started",
 		Payload:    "{}",
@@ -211,7 +267,7 @@ func TestEventRepo_RejectsDuplicateSequenceNumber(t *testing.T) {
 	_, err := eventRepo.Create(context.Background(), sqlite.Event{
 		ID:         "event-1",
 		SessionID:  session.ID,
-		TaskID:     task.ID,
+		TaskID:     stringPtr(task.ID),
 		SequenceNo: 1,
 		EventType:  "started",
 		Payload:    "{}",
@@ -224,7 +280,7 @@ func TestEventRepo_RejectsDuplicateSequenceNumber(t *testing.T) {
 	_, err = eventRepo.Create(context.Background(), sqlite.Event{
 		ID:         "event-2",
 		SessionID:  session.ID,
-		TaskID:     task.ID,
+		TaskID:     stringPtr(task.ID),
 		SequenceNo: 1,
 		EventType:  "duplicate",
 		Payload:    "{}",
@@ -266,6 +322,29 @@ func TestContainerRepo_CreateAndLoad(t *testing.T) {
 		t.Fatalf("get container: %v", err)
 	}
 	assertContainerEqual(t, created, loaded)
+}
+
+func TestEventRepo_RejectsUnknownTask(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	eventRepo := sqlite.NewEventRepo(db)
+	session := mustCreateSessionWithID(t, sessionRepo, "session-missing-task")
+	missingTaskID := "task-missing"
+
+	_, err := eventRepo.Create(context.Background(), sqlite.Event{
+		ID:         "event-missing-task",
+		SessionID:  session.ID,
+		TaskID:     &missingTaskID,
+		SequenceNo: 1,
+		EventType:  "started",
+		Payload:    "{}",
+		CreatedAt:  time.Unix(1_700_000_740, 0).UTC(),
+	})
+	if err == nil {
+		t.Fatal("expected event creation with unknown task to fail")
+	}
 }
 
 func TestTaskRepo_CreateAndLoadWithNilNullableFields(t *testing.T) {
@@ -322,13 +401,11 @@ func mustCreateSession(t *testing.T, repo *sqlite.SessionRepo) sqlite.Session {
 	t.Helper()
 
 	now := time.Unix(1_700_000_000, 123_000_000).UTC()
-	containerID := "container-1"
 	session, err := repo.Create(context.Background(), sqlite.Session{
 		ID:            "session-1",
 		AgentID:       "agent-1",
 		WorkspaceMode: "workspace",
 		WorkspacePath: "/tmp/workspace",
-		ContainerID:   &containerID,
 		Status:        "pending",
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -451,4 +528,8 @@ func stringPtrEqual(a, b *string) bool {
 	default:
 		return *a == *b
 	}
+}
+
+func stringPtr(s string) *string {
+	return &s
 }
