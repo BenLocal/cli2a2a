@@ -209,6 +209,70 @@ func (s *Service) SubmitTask(ctx context.Context, in SubmitTaskInput) (*TaskStre
 	return newTaskStream(task, stream, s.tasks, s.events), nil
 }
 
+func (s *Service) InterruptTask(ctx context.Context, sessionID, taskID string) error {
+	if sessionID == "" {
+		return errors.New("session id is required")
+	}
+	if taskID == "" {
+		return errors.New("task id is required")
+	}
+	if s.runtime == nil {
+		return errors.New("runtime is required")
+	}
+	if s.tasks == nil {
+		return errors.New("tasks repository is required")
+	}
+
+	task, err := s.tasks.Get(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if task.SessionID != sessionID {
+		return fmt.Errorf("task %q does not belong to session %q", taskID, sessionID)
+	}
+
+	return s.runtime.InterruptTask(ctx, runtime.InterruptTaskRequest{
+		SessionID: sessionID,
+		TaskID:    taskID,
+	})
+}
+
+func (s *Service) ListSessionEvents(ctx context.Context, sessionID string) ([]runtime.Event, error) {
+	if sessionID == "" {
+		return nil, errors.New("session id is required")
+	}
+	if s.sessions == nil {
+		return nil, errors.New("sessions repository is required")
+	}
+	if s.events == nil {
+		return nil, errors.New("events repository is required")
+	}
+
+	if _, err := s.sessions.Get(ctx, sessionID); err != nil {
+		return nil, err
+	}
+
+	records, err := s.events.ListBySessionID(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	events := make([]runtime.Event, 0, len(records))
+	for _, record := range records {
+		events = append(events, runtime.Event{
+			ID:         record.ID,
+			SessionID:  record.SessionID,
+			TaskID:     record.TaskID,
+			SequenceNo: record.SequenceNo,
+			Type:       runtime.EventType(record.EventType),
+			Payload:    []byte(record.Payload),
+			CreatedAt:  record.CreatedAt,
+		})
+	}
+
+	return events, nil
+}
+
 func (s *Service) newID(prefix string) string {
 	if s.idFactory != nil {
 		return s.idFactory(prefix)
