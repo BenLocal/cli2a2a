@@ -26,6 +26,19 @@ func TestPrepareEphemeralWorkspace(t *testing.T) {
 	}
 }
 
+func TestPrepareEphemeralWorkspaceRejectsTraversalSessionID(t *testing.T) {
+	root := t.TempDir()
+	mgr := workspace.NewManager(root)
+
+	_, err := mgr.Prepare(context.Background(), workspace.Request{
+		Mode:      workspace.WorkspaceEphemeral,
+		SessionID: "../outside",
+	})
+	if err == nil {
+		t.Fatal("expected traversal session id to be rejected")
+	}
+}
+
 func TestPrepareBindWorkspaceRejectsMissingPath(t *testing.T) {
 	root := t.TempDir()
 	mgr := workspace.NewManager(root)

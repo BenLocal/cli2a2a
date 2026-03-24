@@ -43,11 +43,12 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Workspace, error) {
 
 	switch req.Mode {
 	case WorkspaceEphemeral:
-		if req.SessionID == "" {
-			return Workspace{}, errors.New("workspace session id is required")
+		name, err := safeSessionDirName(req.SessionID)
+		if err != nil {
+			return Workspace{}, err
 		}
 
-		hostPath := filepath.Join(m.root, req.SessionID)
+		hostPath := filepath.Join(m.root, name)
 		if err := os.MkdirAll(hostPath, 0o755); err != nil {
 			return Workspace{}, fmt.Errorf("create ephemeral workspace: %w", err)
 		}
@@ -76,4 +77,18 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Workspace, error) {
 	default:
 		return Workspace{}, fmt.Errorf("unsupported workspace mode: %s", req.Mode)
 	}
+}
+
+func safeSessionDirName(sessionID string) (string, error) {
+	if sessionID == "" {
+		return "", errors.New("workspace session id is required")
+	}
+	if sessionID == "." || sessionID == ".." {
+		return "", fmt.Errorf("invalid workspace session id: %q", sessionID)
+	}
+	if sessionID != filepath.Base(sessionID) {
+		return "", fmt.Errorf("invalid workspace session id: %q", sessionID)
+	}
+
+	return sessionID, nil
 }
