@@ -2,14 +2,20 @@ package integration_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"cli2a2a/internal/core"
 	runtimeapi "cli2a2a/internal/runtime"
+	"cli2a2a/internal/store/sqlite"
 	"cli2a2a/internal/testutil/fakeruntime"
+	"cli2a2a/internal/workspace"
 )
 
 func TestFakeRuntime_SendUserMessageReturnsDeterministicStream(t *testing.T) {
@@ -261,4 +267,162 @@ func assertEventEqual(t *testing.T, want, got runtimeapi.Event) {
 
 func stringPtr(v string) *string {
 	return &v
+}
+
+func TestService_CreateSessionPersistsAndPreparesWorkspace(t *testing.T) {
+	t.Parallel()
+
+	svc, sessionRepo, _, _, _ := newTestService(t)
+	ctx := context.Background()
+
+	session, err := svc.CreateSession(ctx, core.CreateSessionInput{
+		AgentID:       "codex-agent",
+		WorkspaceMode: core.WorkspaceModeEphemeral,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	loaded, err := sessionRepo.Get(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("load session: %v", err)
+	}
+
+	if loaded.ID != session.ID {
+		t.Fatalf("expected session id %q, got %q", session.ID, loaded.ID)
+	}
+	if loaded.AgentID != "codex-agent" {
+		t.Fatalf("expected agent id %q, got %q", "codex-agent", loaded.AgentID)
+	}
+	if loaded.WorkspaceMode != string(core.WorkspaceModeEphemeral) {
+		t.Fatalf("expected workspace mode %q, got %q", core.WorkspaceModeEphemeral, loaded.WorkspaceMode)
+	}
+	if loaded.WorkspacePath == "" {
+		t.Fatal("expected workspace path to be populated")
+	}
+	if _, err := os.Stat(loaded.WorkspacePath); err != nil {
+		t.Fatalf("expected prepared workspace to exist: %v", err)
+	}
+}
+
+func TestService_SubmitTaskPersistsEventsAndReturnsTerminalEvent(t *testing.T) {
+	t.Parallel()
+
+	svc, sessionRepo, taskRepo, eventRepo, _ := newTestService(t)
+	ctx := context.Background()
+
+	session, err := svc.CreateSession(ctx, core.CreateSessionInput{
+		AgentID:       "codex-agent",
+		WorkspaceMode: core.WorkspaceModeEphemeral,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	if _, err := sessionRepo.Get(ctx, session.ID); err != nil {
+		t.Fatalf("load session: %v", err)
+	}
+
+	stream, err := svc.SubmitTask(ctx, core.SubmitTaskInput{
+		SessionID: session.ID,
+		Message:   "inspect repo",
+	})
+	if err != nil {
+		t.Fatalf("submit task: %v", err)
+	}
+
+	events := collectEvents(t, stream)
+	if len(events) == 0 {
+		t.Fatal("expected streamed events")
+	}
+	if events[len(events)-1].Type != runtimeapi.EventTypeTaskCompleted {
+		t.Fatalf("expected terminal completed event, got %q", events[len(events)-1].Type)
+	}
+	if got := stream.Task().State; got != core.TaskCompleted {
+		t.Fatalf("expected task state %q, got %q", core.TaskCompleted, got)
+	}
+
+	task, err := taskRepo.Get(ctx, stream.Task().ID)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	if task.Status != string(core.TaskStarting) {
+		t.Fatalf("expected persisted task status %q, got %q", core.TaskStarting, task.Status)
+	}
+	if task.InputPayload != `{"message":"inspect repo"}` {
+		t.Fatalf("expected task payload to be persisted, got %s", task.InputPayload)
+	}
+
+	persistedEvents, err := eventRepo.ListBySessionID(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(persistedEvents) != len(events) {
+		t.Fatalf("expected %d persisted events, got %d", len(events), len(persistedEvents))
+	}
+	for i := range events {
+		assertEventEqual(t, events[i], sqliteEventToRuntimeEvent(persistedEvents[i]))
+	}
+}
+
+func newTestService(t *testing.T) (*core.Service, *sqlite.SessionRepo, *sqlite.TaskRepo, *sqlite.EventRepo, *runtimeapi.FakeAdapter) {
+	t.Helper()
+
+	db := openSQLiteTestDB(t)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	sessions := sqlite.NewSessionRepo(db)
+	tasks := sqlite.NewTaskRepo(db)
+	events := sqlite.NewEventRepo(db)
+	rt := fakeruntime.New()
+	mgr := mustNewWorkspaceManager(t)
+
+	return core.NewService(core.Deps{
+		Sessions:   sessions,
+		Tasks:      tasks,
+		Events:     events,
+		Runtime:    rt,
+		Workspaces: mgr,
+	}), sessions, tasks, events, rt
+}
+
+func openSQLiteTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+
+	dsn := filepath.Join(t.TempDir(), "store.db")
+	db, err := sqlite.Open(dsn)
+	if err != nil {
+		t.Fatalf("open sqlite db: %v", err)
+	}
+
+	return db
+}
+
+func mustNewWorkspaceManager(t *testing.T) *workspace.Manager {
+	t.Helper()
+
+	root := filepath.Join(t.TempDir(), "workspaces")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatalf("create workspace root: %v", err)
+	}
+
+	mgr, err := workspace.NewManager(root)
+	if err != nil {
+		t.Fatalf("create workspace manager: %v", err)
+	}
+	return mgr
+}
+
+func sqliteEventToRuntimeEvent(event sqlite.Event) runtimeapi.Event {
+	return runtimeapi.Event{
+		ID:         event.ID,
+		SessionID:  event.SessionID,
+		TaskID:     event.TaskID,
+		SequenceNo: event.SequenceNo,
+		Type:       runtimeapi.EventType(event.EventType),
+		Payload:    json.RawMessage(event.Payload),
+		CreatedAt:  event.CreatedAt,
+	}
 }

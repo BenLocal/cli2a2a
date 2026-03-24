@@ -11,10 +11,12 @@ import (
 )
 
 type FakeAdapter struct {
-	mu        sync.Mutex
-	sessions  map[string]*fakeSession
-	nextEvent int64
-	baseTime  time.Time
+	mu                       sync.Mutex
+	sessions                 map[string]*fakeSession
+	nextEvent                int64
+	baseTime                 time.Time
+	failNextSendUserMessage  bool
+	failNextStreamAfterFirst bool
 }
 
 type fakeSession struct {
@@ -26,12 +28,14 @@ type fakeSession struct {
 }
 
 type fakeEventStream struct {
-	adapter   *FakeAdapter
-	sessionID string
-	taskID    string
-	events    []eventBlueprint
-	index     int
-	closed    bool
+	adapter        *FakeAdapter
+	sessionID      string
+	taskID         string
+	events         []eventBlueprint
+	index          int
+	closed         bool
+	failAfterFirst bool
+	failed         bool
 }
 
 type eventBlueprint struct {
@@ -60,6 +64,20 @@ func NewFakeAdapter() *FakeAdapter {
 		sessions: make(map[string]*fakeSession),
 		baseTime: time.Unix(1_700_000_000, 0).UTC(),
 	}
+}
+
+func (f *FakeAdapter) FailNextSendUserMessage() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.failNextSendUserMessage = true
+}
+
+func (f *FakeAdapter) FailNextStreamAfterFirstEvent() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.failNextStreamAfterFirst = true
 }
 
 func (f *FakeAdapter) CreateOrResumeSession(ctx context.Context, req CreateOrResumeSessionRequest) (Session, error) {
@@ -126,6 +144,11 @@ func (f *FakeAdapter) SendUserMessage(ctx context.Context, req SendUserMessageRe
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if f.failNextSendUserMessage {
+		f.failNextSendUserMessage = false
+		return nil, ErrUnavailable
+	}
+
 	session, ok := f.sessions[req.SessionID]
 	if !ok {
 		return nil, fmt.Errorf("unknown session %q", req.SessionID)
@@ -138,6 +161,9 @@ func (f *FakeAdapter) SendUserMessage(ctx context.Context, req SendUserMessageRe
 	session.activeTaskID = taskID
 	session.interruptRequested = false
 
+	failAfterFirst := f.failNextStreamAfterFirst
+	f.failNextStreamAfterFirst = false
+
 	return &fakeEventStream{
 		adapter:   f,
 		sessionID: req.SessionID,
@@ -147,6 +173,7 @@ func (f *FakeAdapter) SendUserMessage(ctx context.Context, req SendUserMessageRe
 			{Type: EventTypeTaskOutput, Payload: taskOutputPayload{Content: "ack: " + req.Message}},
 			{Type: EventTypeTaskCompleted, Payload: taskCompletedPayload{Result: "completed"}},
 		},
+		failAfterFirst: failAfterFirst,
 	}, nil
 }
 
@@ -235,6 +262,15 @@ func (s *fakeEventStream) Recv(ctx context.Context) (Event, error) {
 	if session.shutdown {
 		s.closed = true
 		return Event{}, io.EOF
+	}
+
+	if s.failAfterFirst && s.index > 0 && !s.failed {
+		s.failed = true
+		s.closed = true
+		if session.activeTaskID == s.taskID {
+			session.activeTaskID = ""
+		}
+		return Event{}, ErrUnavailable
 	}
 
 	if session.interruptRequested && session.activeTaskID == s.taskID {

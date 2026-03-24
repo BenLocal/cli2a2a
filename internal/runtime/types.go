@@ -1,6 +1,9 @@
 package runtime
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 type WorkspaceMode string
 
@@ -8,6 +11,8 @@ const (
 	WorkspaceModeEphemeral WorkspaceMode = "ephemeral"
 	WorkspaceModeBind      WorkspaceMode = "bind"
 )
+
+var ErrUnavailable = errors.New("runtime unavailable")
 
 type Session struct {
 	ID            string
