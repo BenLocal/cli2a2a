@@ -34,6 +34,10 @@ def json_body(handler):
     return json.loads(payload.decode("utf-8"))
 
 
+def is_valid_workspace_mode(value):
+    return value in ("ephemeral", "bind")
+
+
 def send_json(handler, status, payload):
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     handler.send_response(status)
@@ -104,6 +108,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if not session_id or not agent_id or not workspace_mode or not workspace_path:
             send_json(self, 400, {"error": "missing session fields"})
+            return
+        if not is_valid_workspace_mode(workspace_mode):
+            send_json(self, 400, {"error": "invalid workspace mode"})
             return
 
         with LOCK:

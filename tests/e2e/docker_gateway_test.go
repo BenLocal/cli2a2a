@@ -1,11 +1,14 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os/exec"
 	"strings"
 	"testing"
@@ -85,6 +88,54 @@ func TestDockerGateway_StreamsTaskThroughDockerRuntime(t *testing.T) {
 	}
 }
 
+func TestDockerGateway_RejectsInvalidWorkspaceMode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping docker e2e in short mode")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	imageRef, cleanupImage := buildRuntimeImage(t, ctx)
+	defer cleanupImage()
+
+	baseURL, cleanupContainer := startRuntimeContainer(t, ctx, imageRef)
+	defer cleanupContainer()
+
+	body, err := json.Marshal(map[string]string{
+		"session_id":     "session-invalid-mode",
+		"agent_id":       "agent-e2e",
+		"workspace_mode": "unsupported",
+		"workspace_path": t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/sessions", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid workspace mode, got %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	if !strings.Contains(strings.ToLower(string(respBody)), "invalid workspace mode") {
+		t.Fatalf("expected invalid workspace mode response, got %s", strings.TrimSpace(string(respBody)))
+	}
+}
+
 func collectEvents(t *testing.T, ctx context.Context, stream runtimeapi.EventStream) []runtimeapi.Event {
 	t.Helper()
 
@@ -132,6 +183,75 @@ func buildRuntimeImage(t *testing.T, ctx context.Context) (string, func()) {
 	}
 }
 
+func startRuntimeContainer(t *testing.T, ctx context.Context, imageRef string) (string, func()) {
+	t.Helper()
+
+	containerName := fmt.Sprintf("cli2a2a-gateway-e2e-%d", time.Now().UnixNano())
+	containerID, err := runDockerCommand(ctx, "run", "-d", "--rm", "--name", containerName, "-p", "127.0.0.1::8080", imageRef)
+	if err != nil {
+		t.Fatalf("docker run failed: %v", err)
+	}
+
+	id := strings.TrimSpace(containerID)
+	if id == "" {
+		t.Fatal("docker run returned empty container id")
+	}
+
+	portOutput, err := runDockerCommand(ctx, "port", id, "8080/tcp")
+	if err != nil {
+		t.Fatalf("docker port failed: %v\n%s", err, portOutput)
+	}
+	line := firstNonEmptyLine(portOutput)
+	if line == "" {
+		t.Fatalf("docker port returned empty mapping for container %s", id)
+	}
+	_, port, err := net.SplitHostPort(line)
+	if err != nil {
+		t.Fatalf("parse docker port mapping %q: %v", line, err)
+	}
+	baseURL := "http://127.0.0.1:" + port
+	waitForRuntimeHealth(t, ctx, baseURL)
+
+	return baseURL, func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		_, _ = runDockerCommand(cleanupCtx, "rm", "-f", id)
+	}
+}
+
+func waitForRuntimeHealth(t *testing.T, ctx context.Context, baseURL string) {
+	t.Helper()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/healthz", nil)
+		if err == nil {
+			resp, err := client.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					return
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			t.Fatalf("runtime health check timed out: %v", ctx.Err())
+		case <-deadline.C:
+			t.Fatal("runtime health check timed out")
+		case <-ticker.C:
+		}
+	}
+}
+
 func runDockerCommand(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	out, err := cmd.CombinedOutput()
@@ -154,6 +274,16 @@ func isDockerUnavailableOutput(err error, output string) bool {
 		return true
 	}
 	return false
+}
+
+func firstNonEmptyLine(v string) string {
+	for _, line := range strings.Split(v, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			return line
+		}
+	}
+	return ""
 }
 
 func mustEventPayload(t *testing.T, event runtimeapi.Event) map[string]any {
