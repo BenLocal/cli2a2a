@@ -1,6 +1,8 @@
 package a2a
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
 	"time"
 
@@ -65,10 +67,10 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	message := err.Error()
 
 	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		status = http.StatusNotFound
 	case isValidationError(err):
 		status = http.StatusBadRequest
-	case isNotFoundError(err):
-		status = http.StatusNotFound
 	}
 
 	http.Error(w, message, status)

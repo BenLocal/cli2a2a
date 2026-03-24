@@ -2,6 +2,7 @@ package unit_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -35,6 +36,38 @@ func TestHealthEndpointRejectsNonGET(t *testing.T) {
 
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405, got %d", rr.Code)
+	}
+}
+
+func TestAgentsDiscoveryHandler(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/agents", nil)
+	rr := httptest.NewRecorder()
+
+	a2a.NewServer().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+
+	agents, ok := got["agents"].([]any)
+	if !ok {
+		t.Fatalf("expected agents array, got %T", got["agents"])
+	}
+	if len(agents) == 0 {
+		t.Fatal("expected at least one agent")
+	}
+
+	first, ok := agents[0].(map[string]any)
+	if !ok {
+		t.Fatalf("expected agent object, got %T", agents[0])
+	}
+	if first["id"] != "codex-agent" {
+		t.Fatalf("expected agent id %q, got %v", "codex-agent", first["id"])
 	}
 }
 
@@ -74,6 +107,32 @@ func TestCreateSessionHandler(t *testing.T) {
 	}
 }
 
+func TestCreateSessionRejectsTrailingJSON(t *testing.T) {
+	svc := &fakeA2AService{}
+
+	req := httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader(`{"agent_id":"codex-agent","workspace_mode":"ephemeral"} {"extra":true}`))
+	rr := httptest.NewRecorder()
+
+	a2a.NewServer(svc).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestCreateSessionRejectsMalformedJSON(t *testing.T) {
+	svc := &fakeA2AService{}
+
+	req := httptest.NewRequest(http.MethodPost, "/sessions", strings.NewReader(`{"agent_id":"codex-agent",`))
+	rr := httptest.NewRecorder()
+
+	a2a.NewServer(svc).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", rr.Code)
+	}
+}
+
 func TestSubmitTaskHandler(t *testing.T) {
 	svc := &fakeA2AService{
 		submitTaskResult: fakeTaskStream{
@@ -108,6 +167,19 @@ func TestSubmitTaskHandler(t *testing.T) {
 	}
 	if svc.submitTaskInput.SessionID != "session-123" {
 		t.Fatalf("expected session id %q, got %q", "session-123", svc.submitTaskInput.SessionID)
+	}
+}
+
+func TestSubmitTaskMissingSessionReturns404(t *testing.T) {
+	svc := &fakeA2AService{submitTaskErr: sql.ErrNoRows}
+
+	req := httptest.NewRequest(http.MethodPost, "/sessions/session-123/tasks", strings.NewReader(`{"message":"inspect repo"}`))
+	rr := httptest.NewRecorder()
+
+	a2a.NewServer(svc).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
 	}
 }
 
@@ -164,6 +236,19 @@ func TestCancelTaskHandler(t *testing.T) {
 	}
 }
 
+func TestCancelTaskMissingTaskReturns404(t *testing.T) {
+	svc := &fakeA2AService{cancelErr: sql.ErrNoRows}
+
+	req := httptest.NewRequest(http.MethodPost, "/sessions/session-123/tasks/task-123/cancel", nil)
+	rr := httptest.NewRecorder()
+
+	a2a.NewServer(svc).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rr.Code)
+	}
+}
+
 type fakeA2AService struct {
 	createSessionInput  core.CreateSessionInput
 	createSessionResult core.Session
@@ -172,6 +257,8 @@ type fakeA2AService struct {
 	events              []runtimeapi.Event
 	cancelSessionID     string
 	cancelTaskID        string
+	submitTaskErr       error
+	cancelErr           error
 }
 
 func (f *fakeA2AService) CreateSession(ctx context.Context, in core.CreateSessionInput) (core.Session, error) {
@@ -187,6 +274,9 @@ func (f *fakeA2AService) SubmitTask(ctx context.Context, in core.SubmitTaskInput
 		return nil, err
 	}
 	f.submitTaskInput = in
+	if f.submitTaskErr != nil {
+		return nil, f.submitTaskErr
+	}
 	return &f.submitTaskResult, nil
 }
 
@@ -203,6 +293,9 @@ func (f *fakeA2AService) ListSessionEvents(ctx context.Context, sessionID string
 func (f *fakeA2AService) InterruptTask(ctx context.Context, sessionID, taskID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if f.cancelErr != nil {
+		return f.cancelErr
 	}
 	f.cancelSessionID = sessionID
 	f.cancelTaskID = taskID
