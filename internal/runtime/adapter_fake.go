@@ -18,16 +18,25 @@ type FakeAdapter struct {
 }
 
 type fakeSession struct {
-	session        Session
-	shutdown       bool
-	nextSequenceNo int64
+	session            Session
+	shutdown           bool
+	nextSequenceNo     int64
+	activeTaskID       string
+	interruptRequested bool
 }
 
 type fakeEventStream struct {
-	mu     sync.Mutex
-	events []Event
-	index  int
-	closed bool
+	adapter   *FakeAdapter
+	sessionID string
+	taskID    string
+	events    []eventBlueprint
+	index     int
+	closed    bool
+}
+
+type eventBlueprint struct {
+	Type    EventType
+	Payload any
 }
 
 type taskStartedPayload struct {
@@ -40,6 +49,10 @@ type taskOutputPayload struct {
 
 type taskCompletedPayload struct {
 	Result string `json:"result"`
+}
+
+type taskInterruptedPayload struct {
+	Reason string `json:"reason"`
 }
 
 func NewFakeAdapter() *FakeAdapter {
@@ -61,15 +74,26 @@ func (f *FakeAdapter) CreateOrResumeSession(ctx context.Context, req CreateOrRes
 	defer f.mu.Unlock()
 
 	if existing, ok := f.sessions[req.SessionID]; ok {
-		existing.shutdown = false
+		if existing.shutdown {
+			return Session{}, fmt.Errorf("session %q is shut down", req.SessionID)
+		}
+		if req.AgentID != existing.session.AgentID {
+			return Session{}, fmt.Errorf("session %q conflict: agent id mismatch", req.SessionID)
+		}
+		if req.WorkspaceMode != existing.session.WorkspaceMode {
+			return Session{}, fmt.Errorf("session %q conflict: workspace mode mismatch", req.SessionID)
+		}
+		if req.WorkspacePath != existing.session.WorkspacePath {
+			return Session{}, fmt.Errorf("session %q conflict: workspace path mismatch", req.SessionID)
+		}
 		return existing.session, nil
 	}
 
 	if req.AgentID == "" {
 		return Session{}, errors.New("agent id is required")
 	}
-	if req.WorkspaceMode == "" {
-		return Session{}, errors.New("workspace mode is required")
+	if !isValidWorkspaceMode(req.WorkspaceMode) {
+		return Session{}, errors.New("workspace mode must be ephemeral or bind")
 	}
 	if req.WorkspacePath == "" {
 		return Session{}, errors.New("workspace path is required")
@@ -111,13 +135,19 @@ func (f *FakeAdapter) SendUserMessage(ctx context.Context, req SendUserMessageRe
 	}
 
 	taskID := req.TaskID
-	events := []Event{
-		f.newEventLocked(session, &taskID, EventTypeTaskStarted, taskStartedPayload{Message: req.Message}),
-		f.newEventLocked(session, &taskID, EventTypeTaskOutput, taskOutputPayload{Content: "ack: " + req.Message}),
-		f.newEventLocked(session, &taskID, EventTypeTaskCompleted, taskCompletedPayload{Result: "completed"}),
-	}
+	session.activeTaskID = taskID
+	session.interruptRequested = false
 
-	return &fakeEventStream{events: events}, nil
+	return &fakeEventStream{
+		adapter:   f,
+		sessionID: req.SessionID,
+		taskID:    taskID,
+		events: []eventBlueprint{
+			{Type: EventTypeTaskStarted, Payload: taskStartedPayload{Message: req.Message}},
+			{Type: EventTypeTaskOutput, Payload: taskOutputPayload{Content: "ack: " + req.Message}},
+			{Type: EventTypeTaskCompleted, Payload: taskCompletedPayload{Result: "completed"}},
+		},
+	}, nil
 }
 
 func (f *FakeAdapter) InterruptTask(ctx context.Context, req InterruptTaskRequest) error {
@@ -134,9 +164,17 @@ func (f *FakeAdapter) InterruptTask(ctx context.Context, req InterruptTaskReques
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if _, ok := f.sessions[req.SessionID]; !ok {
+	session, ok := f.sessions[req.SessionID]
+	if !ok {
 		return fmt.Errorf("unknown session %q", req.SessionID)
 	}
+	if session.shutdown {
+		return fmt.Errorf("session %q is shut down", req.SessionID)
+	}
+	if session.activeTaskID != req.TaskID {
+		return fmt.Errorf("session %q has no active task %q", req.SessionID, req.TaskID)
+	}
+	session.interruptRequested = true
 
 	return nil
 }
@@ -183,25 +221,66 @@ func (s *fakeEventStream) Recv(ctx context.Context) (Event, error) {
 		return Event{}, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.adapter.mu.Lock()
+	defer s.adapter.mu.Unlock()
 
 	if s.closed {
 		return Event{}, io.EOF
 	}
-	if s.index >= len(s.events) {
+
+	session, ok := s.adapter.sessions[s.sessionID]
+	if !ok {
+		return Event{}, fmt.Errorf("unknown session %q", s.sessionID)
+	}
+	if session.shutdown {
+		s.closed = true
 		return Event{}, io.EOF
 	}
 
-	event := s.events[s.index]
+	if session.interruptRequested && session.activeTaskID == s.taskID {
+		session.interruptRequested = false
+		session.activeTaskID = ""
+		s.closed = true
+		s.index = len(s.events)
+		event := s.adapter.newEventLocked(session, &s.taskID, EventTypeTaskInterrupted, taskInterruptedPayload{
+			Reason: "interrupt requested",
+		})
+		return event, nil
+	}
+
+	if s.index >= len(s.events) {
+		s.closed = true
+		if session.activeTaskID == s.taskID {
+			session.activeTaskID = ""
+		}
+		return Event{}, io.EOF
+	}
+
+	blueprint := s.events[s.index]
 	s.index++
+	event := s.adapter.newEventLocked(session, &s.taskID, blueprint.Type, blueprint.Payload)
+	if s.index >= len(s.events) {
+		s.closed = true
+		if session.activeTaskID == s.taskID {
+			session.activeTaskID = ""
+		}
+	}
 	return event, nil
 }
 
 func (s *fakeEventStream) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.adapter.mu.Lock()
+	defer s.adapter.mu.Unlock()
 
 	s.closed = true
 	return nil
+}
+
+func isValidWorkspaceMode(mode WorkspaceMode) bool {
+	switch mode {
+	case WorkspaceModeEphemeral, WorkspaceModeBind:
+		return true
+	default:
+		return false
+	}
 }

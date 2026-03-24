@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +87,129 @@ func TestFakeRuntime_SendUserMessageReturnsDeterministicStream(t *testing.T) {
 
 	if _, err := stream.Recv(ctx); err != io.EOF {
 		t.Fatalf("expected EOF after stream exhaustion, got %v", err)
+	}
+}
+
+func TestFakeRuntime_InterruptTaskEmitsInterruptedEvent(t *testing.T) {
+	t.Parallel()
+
+	rt := fakeruntime.New()
+	ctx := context.Background()
+
+	session, err := rt.CreateOrResumeSession(ctx, runtimeapi.CreateOrResumeSessionRequest{
+		SessionID:     "session-interrupt",
+		AgentID:       "agent-1",
+		WorkspaceMode: runtimeapi.WorkspaceModeEphemeral,
+		WorkspacePath: "/tmp/workspace",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	stream, err := rt.SendUserMessage(ctx, runtimeapi.SendUserMessageRequest{
+		SessionID: session.ID,
+		TaskID:    "task-1",
+		Message:   "hello world",
+	})
+	if err != nil {
+		t.Fatalf("send user message: %v", err)
+	}
+
+	first, err := stream.Recv(ctx)
+	if err != nil {
+		t.Fatalf("recv first event: %v", err)
+	}
+	if first.Type != runtimeapi.EventTypeTaskStarted {
+		t.Fatalf("expected first event type %q, got %q", runtimeapi.EventTypeTaskStarted, first.Type)
+	}
+
+	if err := rt.InterruptTask(ctx, runtimeapi.InterruptTaskRequest{
+		SessionID: session.ID,
+		TaskID:    "task-1",
+	}); err != nil {
+		t.Fatalf("interrupt task: %v", err)
+	}
+
+	interrupted, err := stream.Recv(ctx)
+	if err != nil {
+		t.Fatalf("recv interrupted event: %v", err)
+	}
+	if interrupted.Type != runtimeapi.EventTypeTaskInterrupted {
+		t.Fatalf("expected interrupted event type %q, got %q", runtimeapi.EventTypeTaskInterrupted, interrupted.Type)
+	}
+	if interrupted.SequenceNo != 2 {
+		t.Fatalf("expected interrupted sequence 2, got %d", interrupted.SequenceNo)
+	}
+	if _, err := stream.Recv(ctx); err != io.EOF {
+		t.Fatalf("expected EOF after interrupted event, got %v", err)
+	}
+}
+
+func TestFakeRuntime_CreateOrResumeSessionRejectsConflictingValues(t *testing.T) {
+	t.Parallel()
+
+	rt := fakeruntime.New()
+	ctx := context.Background()
+
+	_, err := rt.CreateOrResumeSession(ctx, runtimeapi.CreateOrResumeSessionRequest{
+		SessionID:     "session-resume",
+		AgentID:       "agent-1",
+		WorkspaceMode: runtimeapi.WorkspaceModeEphemeral,
+		WorkspacePath: "/tmp/workspace",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	_, err = rt.CreateOrResumeSession(ctx, runtimeapi.CreateOrResumeSessionRequest{
+		SessionID:     "session-resume",
+		AgentID:       "agent-2",
+		WorkspaceMode: runtimeapi.WorkspaceModeBind,
+		WorkspacePath: "/tmp/other-workspace",
+	})
+	if err == nil {
+		t.Fatal("expected conflicting resume to fail")
+	}
+	if !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("expected conflict error, got %v", err)
+	}
+}
+
+func TestFakeRuntime_ShutdownSessionPreventsReuseAndMessages(t *testing.T) {
+	t.Parallel()
+
+	rt := fakeruntime.New()
+	ctx := context.Background()
+
+	session, err := rt.CreateOrResumeSession(ctx, runtimeapi.CreateOrResumeSessionRequest{
+		SessionID:     "session-shutdown",
+		AgentID:       "agent-1",
+		WorkspaceMode: runtimeapi.WorkspaceModeEphemeral,
+		WorkspacePath: "/tmp/workspace",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	if err := rt.ShutdownSession(ctx, runtimeapi.ShutdownSessionRequest{SessionID: session.ID}); err != nil {
+		t.Fatalf("shutdown session: %v", err)
+	}
+
+	if _, err := rt.CreateOrResumeSession(ctx, runtimeapi.CreateOrResumeSessionRequest{
+		SessionID:     session.ID,
+		AgentID:       "agent-1",
+		WorkspaceMode: runtimeapi.WorkspaceModeEphemeral,
+		WorkspacePath: "/tmp/workspace",
+	}); err == nil {
+		t.Fatal("expected resume after shutdown to fail")
+	}
+
+	if _, err := rt.SendUserMessage(ctx, runtimeapi.SendUserMessageRequest{
+		SessionID: session.ID,
+		TaskID:    "task-1",
+		Message:   "hello again",
+	}); err == nil {
+		t.Fatal("expected send after shutdown to fail")
 	}
 }
 
