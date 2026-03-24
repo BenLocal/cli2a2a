@@ -30,8 +30,29 @@ type Manager struct {
 	root string
 }
 
-func NewManager(root string) *Manager {
-	return &Manager{root: root}
+func NewManager(root string) (*Manager, error) {
+	if root == "" {
+		return nil, errors.New("workspace root is required")
+	}
+	if !filepath.IsAbs(root) {
+		return nil, fmt.Errorf("workspace root must be absolute: %q", root)
+	}
+
+	cleanRoot := filepath.Clean(root)
+	info, err := os.Stat(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("stat workspace root: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("workspace root is not a directory: %q", cleanRoot)
+	}
+
+	resolvedRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace root: %w", err)
+	}
+
+	return &Manager{root: resolvedRoot}, nil
 }
 
 func (m *Manager) Prepare(ctx context.Context, req Request) (Workspace, error) {
@@ -49,6 +70,9 @@ func (m *Manager) Prepare(ctx context.Context, req Request) (Workspace, error) {
 		}
 
 		hostPath := filepath.Join(m.root, name)
+		if info, err := os.Lstat(hostPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return Workspace{}, fmt.Errorf("workspace path is a symlink: %s", hostPath)
+		}
 		if err := os.MkdirAll(hostPath, 0o755); err != nil {
 			return Workspace{}, fmt.Errorf("create ephemeral workspace: %w", err)
 		}
