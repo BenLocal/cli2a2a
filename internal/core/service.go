@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 type SessionRepository interface {
 	Create(context.Context, sqlite.Session) (sqlite.Session, error)
+	Delete(context.Context, string) error
 	Get(context.Context, string) (sqlite.Session, error)
 }
 
@@ -123,6 +125,12 @@ func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (Ses
 		WorkspaceMode: runtime.WorkspaceMode(persisted.WorkspaceMode),
 		WorkspacePath: persisted.WorkspacePath,
 	}); err != nil {
+		if cleanupErr := s.sessions.Delete(context.Background(), persisted.ID); cleanupErr != nil {
+			return Session{}, fmt.Errorf("%w; cleanup session %q: %v", err, persisted.ID, cleanupErr)
+		}
+		if prepared.Mode == workspace.WorkspaceEphemeral {
+			_ = os.RemoveAll(prepared.HostPath)
+		}
 		return Session{}, err
 	}
 
@@ -238,6 +246,9 @@ func (s *TaskStream) Recv(ctx context.Context) (runtime.Event, error) {
 
 	event, err := s.stream.Recv(ctx)
 	if err != nil {
+		if isCallerContextErr(err) {
+			return runtime.Event{}, err
+		}
 		s.markRuntimeLoss(err)
 		if persistErr := s.persistTask(ctx); persistErr != nil {
 			return runtime.Event{}, persistErr
@@ -372,4 +383,8 @@ func taskFromRecord(task sqlite.Task) Task {
 		EndedAt:       task.EndedAt,
 		FailureReason: task.FailureReason,
 	}
+}
+
+func isCallerContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

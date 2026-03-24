@@ -15,6 +15,7 @@ type FakeAdapter struct {
 	sessions                 map[string]*fakeSession
 	nextEvent                int64
 	baseTime                 time.Time
+	failNextCreateOrResume   bool
 	failNextSendUserMessage  bool
 	failNextStreamAfterFirst bool
 }
@@ -73,6 +74,13 @@ func (f *FakeAdapter) FailNextSendUserMessage() {
 	f.failNextSendUserMessage = true
 }
 
+func (f *FakeAdapter) FailNextCreateOrResumeSession() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.failNextCreateOrResume = true
+}
+
 func (f *FakeAdapter) FailNextStreamAfterFirstEvent() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -90,6 +98,11 @@ func (f *FakeAdapter) CreateOrResumeSession(ctx context.Context, req CreateOrRes
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.failNextCreateOrResume {
+		f.failNextCreateOrResume = false
+		return Session{}, ErrUnavailable
+	}
 
 	if existing, ok := f.sessions[req.SessionID]; ok {
 		if existing.shutdown {

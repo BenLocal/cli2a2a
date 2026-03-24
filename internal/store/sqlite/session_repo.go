@@ -36,6 +36,26 @@ func (r *SessionRepo) Create(ctx context.Context, session Session) (Session, err
 	return session, nil
 }
 
+func (r *SessionRepo) Delete(ctx context.Context, id string) error {
+	result, err := r.db.ExecContext(ctx, `
+		DELETE FROM sessions
+		WHERE id = ?
+	`, id)
+	if err != nil {
+		return err
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return sql.ErrNoRows
+	}
+
+	return nil
+}
+
 // SetContainerID binds the session to a container or clears the binding when containerID is nil.
 func (r *SessionRepo) SetContainerID(ctx context.Context, sessionID string, containerID *string) error {
 	now := timeToUnixNano(time.Now().UTC())
