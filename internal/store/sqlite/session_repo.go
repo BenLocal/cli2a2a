@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"time"
 )
 
 type SessionRepo struct {
@@ -33,6 +34,33 @@ func (r *SessionRepo) Create(ctx context.Context, session Session) (Session, err
 	}
 
 	return session, nil
+}
+
+// SetContainerID binds the session to a container or clears the binding when containerID is nil.
+func (r *SessionRepo) SetContainerID(ctx context.Context, sessionID string, containerID *string) error {
+	now := timeToUnixNano(time.Now().UTC())
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE sessions
+		SET container_id = ?, updated_at = ?
+		WHERE id = ?
+	`,
+		stringPtrToValue(containerID),
+		now,
+		sessionID,
+	)
+	if err != nil {
+		return err
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return sql.ErrNoRows
+	}
+
+	return nil
 }
 
 func (r *SessionRepo) Get(ctx context.Context, id string) (Session, error) {

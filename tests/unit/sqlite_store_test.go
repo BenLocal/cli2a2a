@@ -73,6 +73,56 @@ func TestSessionRepo_RejectsUnknownContainerBinding(t *testing.T) {
 	}
 }
 
+func TestSessionRepo_RejectsCrossSessionContainerBinding(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	containerRepo := sqlite.NewContainerRepo(db)
+	sessionA := mustCreateSessionWithID(t, sessionRepo, "session-a")
+	sessionB := mustCreateSessionWithID(t, sessionRepo, "session-b")
+	container := mustCreateContainerWithID(t, containerRepo, "container-a", sessionA.ID)
+
+	err := sessionRepo.SetContainerID(context.Background(), sessionB.ID, &container.ID)
+	if err == nil {
+		t.Fatal("expected cross-session container binding to fail")
+	}
+}
+
+func TestSessionRepo_SetAndClearContainerBinding(t *testing.T) {
+	db := openSQLiteTestDB(t)
+	defer db.Close()
+
+	sessionRepo := sqlite.NewSessionRepo(db)
+	containerRepo := sqlite.NewContainerRepo(db)
+	session := mustCreateSessionWithID(t, sessionRepo, "session-bind")
+	container := mustCreateContainerWithID(t, containerRepo, "container-bind", session.ID)
+
+	if err := sessionRepo.SetContainerID(context.Background(), session.ID, &container.ID); err != nil {
+		t.Fatalf("bind container: %v", err)
+	}
+
+	loaded, err := sessionRepo.Get(context.Background(), session.ID)
+	if err != nil {
+		t.Fatalf("get bound session: %v", err)
+	}
+	if loaded.ContainerID == nil || *loaded.ContainerID != container.ID {
+		t.Fatalf("expected bound container id %q, got %+v", container.ID, loaded.ContainerID)
+	}
+
+	if err := sessionRepo.SetContainerID(context.Background(), session.ID, nil); err != nil {
+		t.Fatalf("clear container binding: %v", err)
+	}
+
+	loaded, err = sessionRepo.Get(context.Background(), session.ID)
+	if err != nil {
+		t.Fatalf("get cleared session: %v", err)
+	}
+	if loaded.ContainerID != nil {
+		t.Fatalf("expected cleared container id, got %q", *loaded.ContainerID)
+	}
+}
+
 func TestTaskRepo_CreateAndLoad(t *testing.T) {
 	db := openSQLiteTestDB(t)
 	defer db.Close()
@@ -433,6 +483,27 @@ func mustCreateSessionWithID(t *testing.T, repo *sqlite.SessionRepo, id string) 
 		t.Fatalf("create session: %v", err)
 	}
 	return session
+}
+
+func mustCreateContainerWithID(t *testing.T, repo *sqlite.ContainerRepo, id, sessionID string) sqlite.Container {
+	t.Helper()
+
+	createdAt := time.Unix(1_700_000_500, 0).UTC()
+	lastSeenAt := time.Unix(1_700_000_600, 0).UTC()
+	container, err := repo.Create(context.Background(), sqlite.Container{
+		ID:                id,
+		SessionID:         sessionID,
+		DockerContainerID: "docker-" + id,
+		ImageRef:          "example/image:latest",
+		RuntimeStatus:     "running",
+		MountedWorkspace:  "/tmp/workspace",
+		CreatedAt:         createdAt,
+		LastSeenAt:        lastSeenAt,
+	})
+	if err != nil {
+		t.Fatalf("create container: %v", err)
+	}
+	return container
 }
 
 func mustCreateTask(t *testing.T, repo *sqlite.TaskRepo, sessionID string) sqlite.Task {

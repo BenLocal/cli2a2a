@@ -49,6 +49,30 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 			created_at INTEGER NOT NULL,
 			last_seen_at INTEGER NOT NULL
 		)`,
+		`CREATE TRIGGER IF NOT EXISTS sessions_validate_container_binding_insert
+			BEFORE INSERT ON sessions
+			FOR EACH ROW
+			WHEN NEW.container_id IS NOT NULL
+		BEGIN
+			SELECT RAISE(ABORT, 'session container must belong to the same session')
+			WHERE NOT EXISTS (
+				SELECT 1
+				FROM containers
+				WHERE id = NEW.container_id AND session_id = NEW.id
+			);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS sessions_validate_container_binding_update
+			BEFORE UPDATE OF container_id ON sessions
+			FOR EACH ROW
+			WHEN NEW.container_id IS NOT NULL
+		BEGIN
+			SELECT RAISE(ABORT, 'session container must belong to the same session')
+			WHERE NOT EXISTS (
+				SELECT 1
+				FROM containers
+				WHERE id = NEW.container_id AND session_id = NEW.id
+			);
+		END`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id)`,
