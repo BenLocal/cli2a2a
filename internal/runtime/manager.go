@@ -115,25 +115,32 @@ func (m *Manager) Stop(ctx context.Context, sessionID string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	session.shutdown = true
 	adapter := session.adapter
 	containerID := session.container.ID
 	m.mu.Unlock()
 
 	var stopErr error
 	if adapter != nil {
-		if err := adapter.ShutdownSession(ctx, ShutdownSessionRequest{SessionID: sessionID}); err != nil && !errors.Is(err, ErrUnavailable) {
+		if err := adapter.ShutdownSession(ctx, ShutdownSessionRequest{SessionID: sessionID}); err != nil {
 			stopErr = err
 		}
 	}
 	if containerID != "" {
-		if err := m.runner.Stop(ctx, containerID); err != nil && !errors.Is(err, ErrUnavailable) {
+		if err := m.runner.Stop(ctx, containerID); err != nil {
 			if stopErr == nil {
 				stopErr = err
 			} else {
 				stopErr = errors.Join(stopErr, err)
 			}
 		}
+	}
+
+	if stopErr == nil {
+		m.mu.Lock()
+		if session, ok := m.sessions[sessionID]; ok {
+			session.shutdown = true
+		}
+		m.mu.Unlock()
 	}
 
 	return stopErr

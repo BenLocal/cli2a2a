@@ -295,16 +295,21 @@ func (s *httpEventStream) Recv(ctx context.Context) (Event, error) {
 		return Event{}, err
 	}
 
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.Close()
+	})
+	defer stop()
+
 	var wire wireEvent
 	if err := s.decoder.Decode(&wire); err != nil {
+		if err := ctx.Err(); err != nil {
+			return Event{}, err
+		}
 		if errors.Is(err, io.EOF) {
 			_ = s.Close()
 			return Event{}, io.EOF
 		}
 		_ = s.Close()
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Event{}, err
-		}
 		return Event{}, unavailableError("read event stream", err)
 	}
 
