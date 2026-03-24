@@ -59,12 +59,15 @@ type Service struct {
 }
 
 type TaskStream struct {
-	mu       sync.Mutex
-	task     Task
-	stream   runtime.EventStream
-	tasks    TaskRepository
-	events   EventRepository
-	terminal bool
+	mu        sync.Mutex
+	task      Task
+	tasks     TaskRepository
+	events    EventRepository
+	pending   []runtime.Event
+	notify    chan struct{}
+	done      chan struct{}
+	streamErr error
+	terminal  bool
 }
 
 func NewService(deps Deps) *Service {
@@ -188,7 +191,9 @@ func (s *Service) SubmitTask(ctx context.Context, in SubmitTaskInput) (*TaskStre
 		if _, createErr := s.tasks.Create(ctx, taskToRecord(task)); createErr != nil {
 			return nil, createErr
 		}
-		return &TaskStream{task: task, events: s.events}, sendErr
+		ts := newTaskStream(task, nil, s.tasks, s.events)
+		ts.closeDone()
+		return ts, sendErr
 	}
 
 	if _, err := s.tasks.Create(ctx, taskToRecord(task)); err != nil {
@@ -196,12 +201,7 @@ func (s *Service) SubmitTask(ctx context.Context, in SubmitTaskInput) (*TaskStre
 		return nil, err
 	}
 
-	return &TaskStream{
-		task:   task,
-		stream: stream,
-		tasks:  s.tasks,
-		events: s.events,
-	}, nil
+	return newTaskStream(task, stream, s.tasks, s.events), nil
 }
 
 func (s *Service) newID(prefix string) string {
@@ -240,42 +240,44 @@ func taskToRecord(task Task) sqlite.Task {
 }
 
 func (s *TaskStream) Recv(ctx context.Context) (runtime.Event, error) {
-	if s.stream == nil {
-		return runtime.Event{}, io.EOF
-	}
-
-	event, err := s.stream.Recv(ctx)
-	if err != nil {
-		if isCallerContextErr(err) {
-			return runtime.Event{}, err
+	for {
+		s.mu.Lock()
+		if len(s.pending) > 0 {
+			event := s.pending[0]
+			s.pending = s.pending[1:]
+			s.mu.Unlock()
+			return event, nil
 		}
-		s.markRuntimeLoss(err)
-		if persistErr := s.persistTask(ctx); persistErr != nil {
-			return runtime.Event{}, persistErr
-		}
-		return runtime.Event{}, err
-	}
+		done := s.isDoneLocked()
+		streamErr := s.streamErr
+		notify := s.notify
+		s.mu.Unlock()
 
-	if err := s.persistEvent(ctx, event); err != nil {
-		s.markFailed(err)
-		if persistErr := s.persistTask(ctx); persistErr != nil {
-			return runtime.Event{}, persistErr
+		if done {
+			if streamErr != nil {
+				return runtime.Event{}, streamErr
+			}
+			return runtime.Event{}, io.EOF
 		}
-		return runtime.Event{}, err
-	}
 
-	s.applyEvent(event)
-	if err := s.persistTask(ctx); err != nil {
-		return runtime.Event{}, err
+		select {
+		case <-ctx.Done():
+			return runtime.Event{}, ctx.Err()
+		case <-notify:
+		case <-s.done:
+			s.mu.Lock()
+			streamErr := s.streamErr
+			s.mu.Unlock()
+			if streamErr != nil {
+				return runtime.Event{}, streamErr
+			}
+			return runtime.Event{}, io.EOF
+		}
 	}
-	return event, nil
 }
 
 func (s *TaskStream) Close() error {
-	if s.stream == nil {
-		return nil
-	}
-	return s.stream.Close()
+	return nil
 }
 
 func (s *TaskStream) Task() Task {
@@ -283,6 +285,10 @@ func (s *TaskStream) Task() Task {
 	defer s.mu.Unlock()
 
 	return s.task
+}
+
+func (s *TaskStream) Done() <-chan struct{} {
+	return s.done
 }
 
 func (s *TaskStream) persistEvent(ctx context.Context, event runtime.Event) error {
@@ -323,6 +329,86 @@ func (s *TaskStream) persistTask(ctx context.Context) error {
 	return nil
 }
 
+func (s *TaskStream) enqueue(event runtime.Event) {
+	s.mu.Lock()
+	s.pending = append(s.pending, event)
+	notify := s.notify
+	s.mu.Unlock()
+
+	select {
+	case notify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *TaskStream) closeDone() {
+	select {
+	case <-s.done:
+	default:
+		close(s.done)
+	}
+}
+
+func (s *TaskStream) isDoneLocked() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func newTaskStream(task Task, stream runtime.EventStream, tasks TaskRepository, events EventRepository) *TaskStream {
+	ts := &TaskStream{
+		task:   task,
+		tasks:  tasks,
+		events: events,
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+	if stream == nil {
+		return ts
+	}
+
+	go ts.pump(stream)
+	return ts
+}
+
+func (s *TaskStream) pump(stream runtime.EventStream) {
+	defer s.closeDone()
+
+	for {
+		event, err := stream.Recv(context.Background())
+		if err != nil {
+			if err == io.EOF {
+				if !s.isTerminal() {
+					s.markRuntimeLoss(err)
+					_ = s.persistTask(context.Background())
+				}
+				return
+			}
+			s.markRuntimeLoss(err)
+			_ = s.persistTask(context.Background())
+			return
+		}
+
+		if err := s.persistEvent(context.Background(), event); err != nil {
+			s.markFailed(err)
+			_ = s.persistTask(context.Background())
+			return
+		}
+
+		s.applyEvent(event)
+		if err := s.persistTask(context.Background()); err != nil {
+			s.markFailed(err)
+			_ = s.persistTask(context.Background())
+			return
+		}
+
+		s.enqueue(event)
+	}
+}
+
 func (s *TaskStream) applyEvent(event runtime.Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -345,6 +431,13 @@ func (s *TaskStream) applyEvent(event runtime.Event) {
 	}
 }
 
+func (s *TaskStream) isTerminal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.terminal
+}
+
 func (s *TaskStream) markRuntimeLoss(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -354,6 +447,7 @@ func (s *TaskStream) markRuntimeLoss(err error) {
 	}
 
 	s.terminal = true
+	s.streamErr = err
 	s.task.State = TaskRuntimeLost
 	now := time.Now().UTC()
 	s.task.EndedAt = &now
@@ -366,6 +460,7 @@ func (s *TaskStream) markFailed(err error) {
 	defer s.mu.Unlock()
 
 	s.terminal = true
+	s.streamErr = err
 	s.task.State = TaskFailed
 	now := time.Now().UTC()
 	s.task.EndedAt = &now
@@ -383,8 +478,4 @@ func taskFromRecord(task sqlite.Task) Task {
 		EndedAt:       task.EndedAt,
 		FailureReason: task.FailureReason,
 	}
-}
-
-func isCallerContextErr(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }

@@ -3,11 +3,15 @@ package integration_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"io"
 	"testing"
+	"time"
 
 	"cli2a2a/internal/core"
 	runtimeapi "cli2a2a/internal/runtime"
+	"cli2a2a/internal/store/sqlite"
 )
 
 func TestService_SubmitTaskMarksRuntimeLostWhenRuntimeUnavailableDuringSubmit(t *testing.T) {
@@ -124,7 +128,7 @@ func TestService_CreateSessionRollsBackWhenRuntimeHandshakeFails(t *testing.T) {
 func TestService_SubmitTaskRecvCancelledContextLeavesTaskStateUnchanged(t *testing.T) {
 	t.Parallel()
 
-	svc, _, taskRepo, _, _ := newTestService(t)
+	svc, _, taskRepo, _, rt := newGatedService(t)
 	ctx := context.Background()
 
 	session, err := svc.CreateSession(ctx, core.CreateSessionInput{
@@ -159,5 +163,190 @@ func TestService_SubmitTaskRecvCancelledContextLeavesTaskStateUnchanged(t *testi
 	}
 	if task.EndedAt != nil {
 		t.Fatalf("expected cancelled recv not to persist ended_at, got %v", task.EndedAt)
+	}
+
+	rt.ReleaseAll()
+	waitForStreamDone(t, stream.Done())
+}
+
+func TestService_SubmitTaskPersistsToTerminalWithoutCallerDraining(t *testing.T) {
+	t.Parallel()
+
+	svc, _, taskRepo, eventRepo, _ := newTestService(t)
+	ctx := context.Background()
+
+	session, err := svc.CreateSession(ctx, core.CreateSessionInput{
+		AgentID:       "codex-agent",
+		WorkspaceMode: core.WorkspaceModeEphemeral,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	stream, err := svc.SubmitTask(ctx, core.SubmitTaskInput{
+		SessionID: session.ID,
+		Message:   "inspect repo",
+	})
+	if err != nil {
+		t.Fatalf("submit task: %v", err)
+	}
+
+	waitForStreamDone(t, stream.Done())
+
+	task, err := taskRepo.Get(ctx, stream.Task().ID)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	if task.Status != string(core.TaskCompleted) {
+		t.Fatalf("expected persisted task status %q, got %q", core.TaskCompleted, task.Status)
+	}
+	if task.EndedAt == nil {
+		t.Fatal("expected completed task to have ended_at")
+	}
+
+	events, err := eventRepo.ListBySessionID(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected 3 persisted events without draining caller stream, got %d", len(events))
+	}
+}
+
+type gatedRuntime struct {
+	allowFirst  chan struct{}
+	allowSecond chan struct{}
+}
+
+type gatedEventStream struct {
+	allowFirst  chan struct{}
+	allowSecond chan struct{}
+	sessionID   string
+	taskID      string
+	message     string
+	index       int
+}
+
+func newGatedService(t *testing.T) (*core.Service, *sqlite.SessionRepo, *sqlite.TaskRepo, *sqlite.EventRepo, *gatedRuntime) {
+	t.Helper()
+
+	db := openSQLiteTestDB(t)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	sessions := sqlite.NewSessionRepo(db)
+	tasks := sqlite.NewTaskRepo(db)
+	events := sqlite.NewEventRepo(db)
+	rt := &gatedRuntime{
+		allowFirst:  make(chan struct{}),
+		allowSecond: make(chan struct{}),
+	}
+	mgr := mustNewWorkspaceManager(t)
+
+	return core.NewService(core.Deps{
+		Sessions:   sessions,
+		Tasks:      tasks,
+		Events:     events,
+		Runtime:    rt,
+		Workspaces: mgr,
+	}), sessions, tasks, events, rt
+}
+
+func (r *gatedRuntime) CreateOrResumeSession(ctx context.Context, req runtimeapi.CreateOrResumeSessionRequest) (runtimeapi.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return runtimeapi.Session{}, err
+	}
+	return runtimeapi.Session{
+		ID:            req.SessionID,
+		AgentID:       req.AgentID,
+		WorkspaceMode: req.WorkspaceMode,
+		WorkspacePath: req.WorkspacePath,
+	}, nil
+}
+
+func (r *gatedRuntime) SendUserMessage(ctx context.Context, req runtimeapi.SendUserMessageRequest) (runtimeapi.EventStream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &gatedEventStream{
+		allowFirst:  r.allowFirst,
+		allowSecond: r.allowSecond,
+		sessionID:   req.SessionID,
+		taskID:      req.TaskID,
+		message:     req.Message,
+	}, nil
+}
+
+func (r *gatedRuntime) InterruptTask(context.Context, runtimeapi.InterruptTaskRequest) error {
+	return nil
+}
+
+func (r *gatedRuntime) ShutdownSession(context.Context, runtimeapi.ShutdownSessionRequest) error {
+	return nil
+}
+
+func (s *gatedEventStream) Recv(ctx context.Context) (runtimeapi.Event, error) {
+	switch s.index {
+	case 0:
+		if err := waitOnGate(ctx, s.allowFirst); err != nil {
+			return runtimeapi.Event{}, err
+		}
+		s.index++
+		return runtimeapi.Event{
+			ID:         "event-0001",
+			SessionID:  s.sessionID,
+			TaskID:     stringPtr(s.taskID),
+			SequenceNo: 1,
+			Type:       runtimeapi.EventTypeTaskStarted,
+			Payload:    json.RawMessage(`{"message":"` + s.message + `"}`),
+		}, nil
+	case 1:
+		if err := waitOnGate(ctx, s.allowSecond); err != nil {
+			return runtimeapi.Event{}, err
+		}
+		s.index++
+		return runtimeapi.Event{
+			ID:         "event-0002",
+			SessionID:  s.sessionID,
+			TaskID:     stringPtr(s.taskID),
+			SequenceNo: 2,
+			Type:       runtimeapi.EventTypeTaskCompleted,
+			Payload:    json.RawMessage(`{"result":"completed"}`),
+		}, nil
+	default:
+		return runtimeapi.Event{}, io.EOF
+	}
+}
+
+func (s *gatedEventStream) Close() error {
+	return nil
+}
+
+func (r *gatedRuntime) ReleaseAll() {
+	close(r.allowFirst)
+	close(r.allowSecond)
+}
+
+func waitOnGate(ctx context.Context, gate <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-gate:
+		return nil
+	}
+}
+
+func waitForStreamDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	select {
+	case <-done:
+		return
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for background stream to finish")
 	}
 }
