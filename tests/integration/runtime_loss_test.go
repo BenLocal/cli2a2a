@@ -213,6 +213,168 @@ func TestService_SubmitTaskPersistsToTerminalWithoutCallerDraining(t *testing.T)
 	}
 }
 
+func TestService_SubmitTaskCloseStopsBackgroundPumpWithoutRuntimeLoss(t *testing.T) {
+	t.Parallel()
+
+	svc, _, taskRepo, eventRepo, _ := newClosableGatedService(t)
+	ctx := context.Background()
+
+	session, err := svc.CreateSession(ctx, core.CreateSessionInput{
+		AgentID:       "codex-agent",
+		WorkspaceMode: core.WorkspaceModeEphemeral,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	stream, err := svc.SubmitTask(ctx, core.SubmitTaskInput{
+		SessionID: session.ID,
+		Message:   "inspect repo",
+	})
+	if err != nil {
+		t.Fatalf("submit task: %v", err)
+	}
+
+	if err := stream.Close(); err != nil {
+		t.Fatalf("close stream: %v", err)
+	}
+
+	waitForStreamDone(t, stream.Done())
+
+	task, err := taskRepo.Get(ctx, stream.Task().ID)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	if task.Status != string(core.TaskStarting) {
+		t.Fatalf("expected task to remain in starting state, got %q", task.Status)
+	}
+	if task.EndedAt != nil {
+		t.Fatalf("expected no terminal timestamp after close, got %v", task.EndedAt)
+	}
+
+	events, err := eventRepo.ListBySessionID(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected no persisted events after close before drain, got %d", len(events))
+	}
+}
+
+type closableGatedRuntime struct {
+	allowFirst  chan struct{}
+	allowSecond chan struct{}
+}
+
+type closableGatedEventStream struct {
+	allowFirst  chan struct{}
+	allowSecond chan struct{}
+	sessionID   string
+	taskID      string
+	message     string
+	index       int
+}
+
+func newClosableGatedService(t *testing.T) (*core.Service, *sqlite.SessionRepo, *sqlite.TaskRepo, *sqlite.EventRepo, *closableGatedRuntime) {
+	t.Helper()
+
+	db := openSQLiteTestDB(t)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	sessions := sqlite.NewSessionRepo(db)
+	tasks := sqlite.NewTaskRepo(db)
+	events := sqlite.NewEventRepo(db)
+	rt := &closableGatedRuntime{
+		allowFirst:  make(chan struct{}),
+		allowSecond: make(chan struct{}),
+	}
+	mgr := mustNewWorkspaceManager(t)
+
+	return core.NewService(core.Deps{
+		Sessions:   sessions,
+		Tasks:      tasks,
+		Events:     events,
+		Runtime:    rt,
+		Workspaces: mgr,
+	}), sessions, tasks, events, rt
+}
+
+func (r *closableGatedRuntime) CreateOrResumeSession(ctx context.Context, req runtimeapi.CreateOrResumeSessionRequest) (runtimeapi.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return runtimeapi.Session{}, err
+	}
+	return runtimeapi.Session{
+		ID:            req.SessionID,
+		AgentID:       req.AgentID,
+		WorkspaceMode: req.WorkspaceMode,
+		WorkspacePath: req.WorkspacePath,
+	}, nil
+}
+
+func (r *closableGatedRuntime) SendUserMessage(ctx context.Context, req runtimeapi.SendUserMessageRequest) (runtimeapi.EventStream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &closableGatedEventStream{
+		allowFirst:  r.allowFirst,
+		allowSecond: r.allowSecond,
+		sessionID:   req.SessionID,
+		taskID:      req.TaskID,
+		message:     req.Message,
+	}, nil
+}
+
+func (r *closableGatedRuntime) InterruptTask(context.Context, runtimeapi.InterruptTaskRequest) error {
+	return nil
+}
+
+func (r *closableGatedRuntime) ShutdownSession(context.Context, runtimeapi.ShutdownSessionRequest) error {
+	return nil
+}
+
+func (s *closableGatedEventStream) Recv(ctx context.Context) (runtimeapi.Event, error) {
+	switch s.index {
+	case 0:
+		if err := waitOnGate(ctx, s.allowFirst); err != nil {
+			return runtimeapi.Event{}, err
+		}
+		s.index++
+		return runtimeapi.Event{
+			ID:         "event-0001",
+			SessionID:  s.sessionID,
+			TaskID:     stringPtr(s.taskID),
+			SequenceNo: 1,
+			Type:       runtimeapi.EventTypeTaskStarted,
+			Payload:    json.RawMessage(`{"message":"` + s.message + `"}`),
+		}, nil
+	case 1:
+		if err := waitOnGate(ctx, s.allowSecond); err != nil {
+			return runtimeapi.Event{}, err
+		}
+		s.index++
+		return runtimeapi.Event{
+			ID:         "event-0002",
+			SessionID:  s.sessionID,
+			TaskID:     stringPtr(s.taskID),
+			SequenceNo: 2,
+			Type:       runtimeapi.EventTypeTaskCompleted,
+			Payload:    json.RawMessage(`{"result":"completed"}`),
+		}, nil
+	default:
+		return runtimeapi.Event{}, io.EOF
+	}
+}
+
+func (s *closableGatedEventStream) Close() error {
+	return nil
+}
+
+func (r *closableGatedRuntime) ReleaseFirst() {
+	close(r.allowFirst)
+}
+
 type gatedRuntime struct {
 	allowFirst  chan struct{}
 	allowSecond chan struct{}
