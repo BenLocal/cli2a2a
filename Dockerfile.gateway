@@ -1,0 +1,239 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1
+ENV PORT=8080
+
+RUN cat > /usr/local/bin/app-server <<'PY' && chmod +x /usr/local/bin/app-server
+#!/usr/bin/env python3
+import json
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8080"))
+
+STATE = {
+    "sessions": {},
+}
+LOCK = threading.Lock()
+
+
+def now_iso(offset_seconds=0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat().replace("+00:00", "Z")
+
+
+def json_body(handler):
+    length = int(handler.headers.get("Content-Length", "0"))
+    if length == 0:
+        return {}
+    payload = handler.rfile.read(length)
+    if not payload:
+        return {}
+    return json.loads(payload.decode("utf-8"))
+
+
+def send_json(handler, status, payload):
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def send_no_content(handler):
+    handler.send_response(204)
+    handler.end_headers()
+
+
+def make_event(session_id, task_id, sequence_no, event_type, payload):
+    return {
+        "id": f"event-{sequence_no:04d}",
+        "session_id": session_id,
+        "task_id": task_id,
+        "sequence_no": sequence_no,
+        "type": event_type,
+        "payload": payload,
+        "created_at": now_iso(sequence_no - 1),
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            send_json(self, 200, {"status": "ok", "ready": True})
+            return
+        send_json(self, 404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path == "/v1/sessions":
+            self.handle_session()
+            return
+
+        parts = [part for part in self.path.split("/") if part]
+        if len(parts) == 4 and parts[0] == "v1" and parts[1] == "sessions" and parts[3] == "shutdown":
+            self.handle_shutdown(parts[2])
+            return
+        if len(parts) == 6 and parts[0] == "v1" and parts[1] == "sessions" and parts[3] == "tasks" and parts[5] == "interrupt":
+            self.handle_interrupt(parts[2], parts[4])
+            return
+        if len(parts) == 4 and parts[0] == "v1" and parts[1] == "sessions" and parts[3] == "tasks":
+            self.handle_task(parts[2])
+            return
+
+        send_json(self, 404, {"error": "not found"})
+
+    def handle_session(self):
+        try:
+            req = json_body(self)
+        except Exception as exc:
+            send_json(self, 400, {"error": str(exc)})
+            return
+
+        session_id = req.get("session_id", "")
+        agent_id = req.get("agent_id", "")
+        workspace_mode = req.get("workspace_mode", "")
+        workspace_path = req.get("workspace_path", "")
+
+        if not session_id or not agent_id or not workspace_mode or not workspace_path:
+            send_json(self, 400, {"error": "missing session fields"})
+            return
+
+        with LOCK:
+            existing = STATE["sessions"].get(session_id)
+            if existing is not None:
+                if (
+                    existing["agent_id"] != agent_id
+                    or existing["workspace_mode"] != workspace_mode
+                    or existing["workspace_path"] != workspace_path
+                ):
+                    send_json(self, 409, {"error": "session conflict"})
+                    return
+                send_json(self, 200, session_response(existing))
+                return
+
+            session = {
+                "id": session_id,
+                "agent_id": agent_id,
+                "workspace_mode": workspace_mode,
+                "workspace_path": workspace_path,
+                "shutdown": False,
+                "sequence_no": 0,
+                "tasks": {},
+            }
+            STATE["sessions"][session_id] = session
+
+        send_json(self, 200, session_response(session))
+
+    def handle_task(self, session_id):
+        try:
+            req = json_body(self)
+        except Exception as exc:
+            send_json(self, 400, {"error": str(exc)})
+            return
+
+        task_id = req.get("task_id", "")
+        message = req.get("message", "")
+        if not task_id or not message:
+            send_json(self, 400, {"error": "missing task fields"})
+            return
+
+        with LOCK:
+            session = STATE["sessions"].get(session_id)
+            if session is None:
+                send_json(self, 404, {"error": "unknown session"})
+                return
+            if session["shutdown"]:
+                send_json(self, 409, {"error": "session is shut down"})
+                return
+            task = session["tasks"].setdefault(task_id, {"interrupt": False})
+            task["interrupt"] = False
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def write_event(event_type, payload):
+            with LOCK:
+                session = STATE["sessions"].get(session_id)
+                if session is None:
+                    return None
+                session["sequence_no"] += 1
+                sequence_no = session["sequence_no"]
+            event = make_event(session_id, task_id, sequence_no, event_type, payload)
+            self.wfile.write(json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n")
+            self.wfile.flush()
+            return event
+
+        write_event("task.started", {"message": message})
+        time.sleep(0.05)
+
+        with LOCK:
+            session = STATE["sessions"].get(session_id)
+            interrupted = session is None or session["shutdown"] or session["tasks"].get(task_id, {}).get("interrupt", False)
+        if interrupted:
+            write_event("task.interrupted", {"reason": "interrupt requested"})
+            return
+
+        write_event("task.output", {"content": "ack: " + message})
+        time.sleep(0.05)
+
+        with LOCK:
+            session = STATE["sessions"].get(session_id)
+            interrupted = session is None or session["shutdown"] or session["tasks"].get(task_id, {}).get("interrupt", False)
+        if interrupted:
+            write_event("task.interrupted", {"reason": "interrupt requested"})
+            return
+
+        write_event("task.completed", {"result": "completed"})
+
+    def handle_interrupt(self, session_id, task_id):
+        with LOCK:
+            session = STATE["sessions"].get(session_id)
+            if session is None:
+                send_json(self, 404, {"error": "unknown session"})
+                return
+            task = session["tasks"].setdefault(task_id, {"interrupt": False})
+            task["interrupt"] = True
+        send_no_content(self)
+
+    def handle_shutdown(self, session_id):
+        with LOCK:
+            session = STATE["sessions"].get(session_id)
+            if session is not None:
+                session["shutdown"] = True
+        send_no_content(self)
+
+
+def session_response(session):
+    return {
+        "id": session["id"],
+        "agent_id": session["agent_id"],
+        "workspace_mode": session["workspace_mode"],
+        "workspace_path": session["workspace_path"],
+    }
+
+
+def main():
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server.daemon_threads = True
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+PY
+
+EXPOSE 8080
+
+CMD ["/usr/local/bin/app-server"]
