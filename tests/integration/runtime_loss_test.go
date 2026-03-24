@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -213,10 +214,10 @@ func TestService_SubmitTaskPersistsToTerminalWithoutCallerDraining(t *testing.T)
 	}
 }
 
-func TestService_SubmitTaskCloseStopsBackgroundPumpWithoutRuntimeLoss(t *testing.T) {
+func TestService_SubmitTaskCloseClosesUnderlyingRuntimeStreamWithoutRuntimeLoss(t *testing.T) {
 	t.Parallel()
 
-	svc, _, taskRepo, eventRepo, _ := newClosableGatedService(t)
+	svc, _, taskRepo, rt := newBlockingClosableService(t)
 	ctx := context.Background()
 
 	session, err := svc.CreateSession(ctx, core.CreateSessionInput{
@@ -235,11 +236,24 @@ func TestService_SubmitTaskCloseStopsBackgroundPumpWithoutRuntimeLoss(t *testing
 		t.Fatalf("submit task: %v", err)
 	}
 
-	if err := stream.Close(); err != nil {
-		t.Fatalf("close stream: %v", err)
+	closed := make(chan error, 1)
+	go func() {
+		closed <- stream.Close()
+	}()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("close stream: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream close")
 	}
 
 	waitForStreamDone(t, stream.Done())
+	if !rt.stream.isClosed() {
+		t.Fatal("expected underlying runtime stream to be closed")
+	}
 
 	task, err := taskRepo.Get(ctx, stream.Task().ID)
 	if err != nil {
@@ -251,13 +265,89 @@ func TestService_SubmitTaskCloseStopsBackgroundPumpWithoutRuntimeLoss(t *testing
 	if task.EndedAt != nil {
 		t.Fatalf("expected no terminal timestamp after close, got %v", task.EndedAt)
 	}
+}
 
-	events, err := eventRepo.ListBySessionID(ctx, session.ID)
-	if err != nil {
-		t.Fatalf("list events: %v", err)
+type blockingClosableRuntime struct {
+	stream *blockingClosableEventStream
+}
+
+type blockingClosableEventStream struct {
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newBlockingClosableService(t *testing.T) (*core.Service, *sqlite.SessionRepo, *sqlite.TaskRepo, *blockingClosableRuntime) {
+	t.Helper()
+
+	db := openSQLiteTestDB(t)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	sessions := sqlite.NewSessionRepo(db)
+	tasks := sqlite.NewTaskRepo(db)
+	events := sqlite.NewEventRepo(db)
+	rt := &blockingClosableRuntime{
+		stream: &blockingClosableEventStream{
+			closed: make(chan struct{}),
+		},
 	}
-	if len(events) != 0 {
-		t.Fatalf("expected no persisted events after close before drain, got %d", len(events))
+	mgr := mustNewWorkspaceManager(t)
+
+	return core.NewService(core.Deps{
+		Sessions:   sessions,
+		Tasks:      tasks,
+		Events:     events,
+		Runtime:    rt,
+		Workspaces: mgr,
+	}), sessions, tasks, rt
+}
+
+func (r *blockingClosableRuntime) CreateOrResumeSession(ctx context.Context, req runtimeapi.CreateOrResumeSessionRequest) (runtimeapi.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return runtimeapi.Session{}, err
+	}
+	return runtimeapi.Session{
+		ID:            req.SessionID,
+		AgentID:       req.AgentID,
+		WorkspaceMode: req.WorkspaceMode,
+		WorkspacePath: req.WorkspacePath,
+	}, nil
+}
+
+func (r *blockingClosableRuntime) SendUserMessage(ctx context.Context, req runtimeapi.SendUserMessageRequest) (runtimeapi.EventStream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.stream, nil
+}
+
+func (r *blockingClosableRuntime) InterruptTask(context.Context, runtimeapi.InterruptTaskRequest) error {
+	return nil
+}
+
+func (r *blockingClosableRuntime) ShutdownSession(context.Context, runtimeapi.ShutdownSessionRequest) error {
+	return nil
+}
+
+func (s *blockingClosableEventStream) Recv(context.Context) (runtimeapi.Event, error) {
+	<-s.closed
+	return runtimeapi.Event{}, io.EOF
+}
+
+func (s *blockingClosableEventStream) Close() error {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+	})
+	return nil
+}
+
+func (s *blockingClosableEventStream) isClosed() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
 	}
 }
 

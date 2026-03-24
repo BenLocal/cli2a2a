@@ -63,11 +63,14 @@ type TaskStream struct {
 	task      Task
 	tasks     TaskRepository
 	events    EventRepository
+	stream    runtime.EventStream
 	pending   []runtime.Event
 	notify    chan struct{}
 	done      chan struct{}
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closing   bool
 	streamErr error
 	terminal  bool
 }
@@ -280,12 +283,20 @@ func (s *TaskStream) Recv(ctx context.Context) (runtime.Event, error) {
 
 func (s *TaskStream) Close() error {
 	s.mu.Lock()
+	s.closing = true
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
+	stream := s.stream
 	done := s.done
 	s.mu.Unlock()
+
+	s.closeOnce.Do(func() {
+		if stream != nil {
+			_ = stream.Close()
+		}
+	})
 
 	s.wg.Wait()
 	select {
@@ -373,12 +384,20 @@ func (s *TaskStream) isDoneLocked() bool {
 	}
 }
 
+func (s *TaskStream) isClosing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.closing
+}
+
 func newTaskStream(task Task, stream runtime.EventStream, tasks TaskRepository, events EventRepository) *TaskStream {
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &TaskStream{
 		task:   task,
 		tasks:  tasks,
 		events: events,
+		stream: stream,
 		notify: make(chan struct{}, 1),
 		done:   make(chan struct{}),
 		cancel: cancel,
@@ -399,6 +418,9 @@ func (s *TaskStream) pump(ctx context.Context, stream runtime.EventStream) {
 	for {
 		event, err := stream.Recv(ctx)
 		if err != nil {
+			if s.isClosing() {
+				return
+			}
 			if errors.Is(err, context.Canceled) {
 				return
 			}
