@@ -34,6 +34,26 @@ func (r *TaskRepo) Create(ctx context.Context, task Task) (Task, error) {
 	return task, nil
 }
 
+func (r *TaskRepo) Update(ctx context.Context, task Task) (Task, error) {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE tasks
+		SET input_payload = ?, status = ?, started_at = ?, ended_at = ?, failure_reason = ?
+		WHERE id = ?
+	`,
+		task.InputPayload,
+		task.Status,
+		timePtrToValue(task.StartedAt),
+		timePtrToValue(task.EndedAt),
+		stringPtrToValue(task.FailureReason),
+		task.ID,
+	)
+	if err != nil {
+		return Task{}, err
+	}
+
+	return task, nil
+}
+
 func (r *TaskRepo) Get(ctx context.Context, id string) (Task, error) {
 	row := r.db.QueryRowContext(ctx, `
 		SELECT id, session_id, input_payload, status, started_at, ended_at, failure_reason

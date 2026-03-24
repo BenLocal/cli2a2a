@@ -22,6 +22,7 @@ type SessionRepository interface {
 
 type TaskRepository interface {
 	Create(context.Context, sqlite.Task) (sqlite.Task, error)
+	Update(context.Context, sqlite.Task) (sqlite.Task, error)
 	Get(context.Context, string) (sqlite.Task, error)
 }
 
@@ -59,6 +60,7 @@ type TaskStream struct {
 	mu       sync.Mutex
 	task     Task
 	stream   runtime.EventStream
+	tasks    TaskRepository
 	events   EventRepository
 	terminal bool
 }
@@ -189,6 +191,7 @@ func (s *Service) SubmitTask(ctx context.Context, in SubmitTaskInput) (*TaskStre
 	return &TaskStream{
 		task:   task,
 		stream: stream,
+		tasks:  s.tasks,
 		events: s.events,
 	}, nil
 }
@@ -236,15 +239,24 @@ func (s *TaskStream) Recv(ctx context.Context) (runtime.Event, error) {
 	event, err := s.stream.Recv(ctx)
 	if err != nil {
 		s.markRuntimeLoss(err)
+		if persistErr := s.persistTask(ctx); persistErr != nil {
+			return runtime.Event{}, persistErr
+		}
 		return runtime.Event{}, err
 	}
 
 	if err := s.persistEvent(ctx, event); err != nil {
 		s.markFailed(err)
+		if persistErr := s.persistTask(ctx); persistErr != nil {
+			return runtime.Event{}, persistErr
+		}
 		return runtime.Event{}, err
 	}
 
 	s.applyEvent(event)
+	if err := s.persistTask(ctx); err != nil {
+		return runtime.Event{}, err
+	}
 	return event, nil
 }
 
@@ -277,6 +289,27 @@ func (s *TaskStream) persistEvent(ctx context.Context, event runtime.Event) erro
 		CreatedAt:  event.CreatedAt,
 	})
 	return err
+}
+
+func (s *TaskStream) persistTask(ctx context.Context) error {
+	if s.tasks == nil {
+		return nil
+	}
+
+	s.mu.Lock()
+	task := s.task
+	s.mu.Unlock()
+
+	updated, err := s.tasks.Update(ctx, taskToRecord(task))
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.task = taskFromRecord(updated)
+	s.mu.Unlock()
+
+	return nil
 }
 
 func (s *TaskStream) applyEvent(event runtime.Event) {
@@ -327,4 +360,16 @@ func (s *TaskStream) markFailed(err error) {
 	s.task.EndedAt = &now
 	reason := err.Error()
 	s.task.FailureReason = &reason
+}
+
+func taskFromRecord(task sqlite.Task) Task {
+	return Task{
+		ID:            task.ID,
+		SessionID:     task.SessionID,
+		InputPayload:  task.InputPayload,
+		State:         TaskState(task.Status),
+		StartedAt:     task.StartedAt,
+		EndedAt:       task.EndedAt,
+		FailureReason: task.FailureReason,
+	}
 }

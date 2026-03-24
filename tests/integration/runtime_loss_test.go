@@ -51,7 +51,7 @@ func TestService_SubmitTaskMarksRuntimeLostWhenRuntimeUnavailableDuringSubmit(t 
 func TestService_SubmitTaskMarksRuntimeLostWhenStreamDrops(t *testing.T) {
 	t.Parallel()
 
-	svc, _, _, _, rt := newTestService(t)
+	svc, _, taskRepo, _, rt := newTestService(t)
 	ctx := context.Background()
 
 	session, err := svc.CreateSession(ctx, core.CreateSessionInput{
@@ -86,5 +86,16 @@ func TestService_SubmitTaskMarksRuntimeLostWhenStreamDrops(t *testing.T) {
 	}
 	if got := stream.Task().State; got != core.TaskRuntimeLost {
 		t.Fatalf("expected task state %q, got %q", core.TaskRuntimeLost, got)
+	}
+
+	task, err := taskRepo.Get(ctx, stream.Task().ID)
+	if err != nil {
+		t.Fatalf("load task: %v", err)
+	}
+	if task.Status != string(core.TaskRuntimeLost) {
+		t.Fatalf("expected persisted task status %q, got %q", core.TaskRuntimeLost, task.Status)
+	}
+	if task.EndedAt == nil {
+		t.Fatal("expected runtime-lost task to have ended_at")
 	}
 }

@@ -346,8 +346,11 @@ func TestService_SubmitTaskPersistsEventsAndReturnsTerminalEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load task: %v", err)
 	}
-	if task.Status != string(core.TaskStarting) {
-		t.Fatalf("expected persisted task status %q, got %q", core.TaskStarting, task.Status)
+	if task.Status != string(core.TaskCompleted) {
+		t.Fatalf("expected persisted task status %q, got %q", core.TaskCompleted, task.Status)
+	}
+	if task.EndedAt == nil {
+		t.Fatal("expected completed task to have ended_at")
 	}
 	if task.InputPayload != `{"message":"inspect repo"}` {
 		t.Fatalf("expected task payload to be persisted, got %s", task.InputPayload)
